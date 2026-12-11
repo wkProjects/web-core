@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main, v*]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: Tests (PHP 8.5${{ matrix.dependencies == 'lowest' && ', lowest dependencies' || '' }})
+    runs-on: ubuntu-latest
+    services:
+      mariadb:
+        image: mariadb:12.3@sha256:4aaf88b3106382c8c18e49f0cec60267be618fc22f858c4503afb2a2555afed3
+        env:
+          MARIADB_ROOT_PASSWORD: root
+          MARIADB_DATABASE: webcore_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    strategy:
+      fail-fast: false
+      matrix:
+        dependencies: ['highest', 'lowest']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: '8.5'
+          extensions: mbstring, pdo, pdo_mysql
+          coverage: none
+      - run: composer update --no-interaction --no-progress --prefer-dist ${PREFER_LOWEST:+--prefer-lowest}
+        env:
+          PREFER_LOWEST: ${{ matrix.dependencies == 'lowest' && '1' || '' }}
+      - run: vendor/bin/phpunit
+        env:
+          TEST_DB_HOST: 127.0.0.1
+          TEST_DB_PORT: 3306
+          TEST_DB_USER: root
+          TEST_DB_PASS: root
+          TEST_DB_NAME: webcore_test
+
+  static-analysis:
+    name: Static analysis, code style
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: '8.5'
+          extensions: mbstring, pdo, pdo_mysql
+          coverage: none
+      - run: composer install --no-interaction --no-progress --prefer-dist
+      - run: composer lint
+      - run: vendor/bin/phpstan analyse --no-progress
+      - run: vendor/bin/phpcs

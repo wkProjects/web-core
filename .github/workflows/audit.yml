@@ -1,0 +1,43 @@
+name: Audit
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - composer.json
+      - composer.lock
+      - .github/workflows/audit.yml
+  pull_request:
+    paths:
+      - composer.json
+      - composer.lock
+      - .github/workflows/audit.yml
+  schedule:
+    - cron: '23 5 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    name: Known vulnerabilities
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: '8.5'
+          coverage: none
+
+      - name: Composer packages
+        run: composer audit --locked

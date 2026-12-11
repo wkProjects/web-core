@@ -1,0 +1,108 @@
+<?php
+
+declare(strict_types=1);
+
+namespace WkProjects\WebCore;
+
+use RuntimeException;
+
+/**
+ * Changes to the database schema: the files migrations/NNNN-name.sql, each applied once, in the order of their
+ * names, by "bin/console db:migrate". The table schema_migrations records the applied ones.
+ */
+final readonly class Migrations
+{
+    public const string TABLE = 'schema_migrations';
+    /** Four digits, a dash, lower-case words joined by dashes: 0001-add-points.sql */
+    private const string NAME_PATTERN = '/^\d{4}(-[a-z0-9]+)+\.sql$/';
+    /** Seconds to wait while another run (e.g. a second container) holds the lock */
+    private const int LOCK_TIMEOUT = 600;
+
+    public function __construct(private Database $db, private string $directory)
+    {
+    }
+
+    /**
+     * The migration files, in the order they are applied.
+     *
+     * @return list<string> file names
+     * @throws RuntimeException for a .sql file with a different name (so it isn't silently skipped)
+     */
+    public function files(): array
+    {
+        $files = @scandir($this->directory);
+        if ($files === false) {
+            throw new RuntimeException("Migrations directory {$this->directory} can't be read");
+        }
+        $names = [];
+        foreach ($files as $file) {
+            if (!str_ends_with($file, '.sql')) {
+                continue;
+            }
+            if (preg_match(self::NAME_PATTERN, $file) !== 1) {
+                throw new RuntimeException("Migration {$file}: the name must look like 0001-add-something.sql");
+            }
+            $names[] = $file;
+        }
+        sort($names, SORT_STRING);
+        return $names;
+    }
+
+    /** @return list<string> the files not applied to the database yet, in the order they will be */
+    public function pending(): array
+    {
+        $this->createTable();
+        $applied = array_map(strval(...), array_column($this->db->all('SELECT `name` FROM `' . self::TABLE . '`'), 'name'));
+        return array_values(array_diff($this->files(), $applied));
+    }
+
+    /**
+     * Applies the pending migrations, each recorded right after it succeeded. Stops at the first that fails and
+     * throws: its statements before the failing one stay applied, it isn't recorded.
+     *
+     * @param (callable(string): void)|null $starting called with the file name before each migration
+     * @return list<string> the applied files
+     * @throws RuntimeException naming the file that failed
+     */
+    public function migrate(?callable $starting = null): array
+    {
+        // Locks are server-wide: the name includes the database, apps on the same server don't wait for each other
+        $lock = $this->db->value("SELECT CONCAT(DATABASE(), '.', ?)", [self::TABLE]);
+        if ($this->db->value('SELECT GET_LOCK(?, ?)', [$lock, self::LOCK_TIMEOUT]) !== 1) {
+            throw new RuntimeException('Another migration run holds the lock ' . $lock . ' for more than ' . self::LOCK_TIMEOUT . ' seconds');
+        }
+        try {
+            $applied = [];
+            // Only read under the lock: a run that held it may have applied some
+            foreach ($this->pending() as $name) {
+                if ($starting !== null) {
+                    $starting($name);
+                }
+                $sql = file_get_contents($this->directory . '/' . $name);
+                if ($sql === false) {
+                    throw new RuntimeException("Migration {$name} can't be read");
+                }
+                try {
+                    $this->db->script($sql);
+                } catch (RuntimeException $e) {
+                    throw new RuntimeException("Migration {$name} failed: " . $e->getMessage(), 0, $e);
+                }
+                $this->db->query('INSERT INTO `' . self::TABLE . '` (`name`) VALUES (?)', [$name]);
+                $applied[] = $name;
+            }
+            return $applied;
+        } finally {
+            $this->db->value('SELECT RELEASE_LOCK(?)', [$lock]);
+        }
+    }
+
+    /** On the first run in a database. The table is in schema.sql too, with the migrations it contains. */
+    private function createTable(): void
+    {
+        $this->db->query('CREATE TABLE IF NOT EXISTS `' . self::TABLE . '` (
+            `name` varchar(100) NOT NULL,
+            `applied_at` timestamp NOT NULL DEFAULT current_timestamp(),
+            PRIMARY KEY (`name`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci');
+    }
+}

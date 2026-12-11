@@ -1,0 +1,52 @@
+{
+    "name": "wkprojects/web-core",
+    "description": "Shared web infrastructure for wkprojects PHP applications",
+    "license": "GPL-3.0-or-later",
+    "require": {
+        "php": ">=8.5",
+        "ext-filter": "*",
+        "ext-mbstring": "*",
+        "ext-pdo": "*",
+        "ext-pdo_mysql": "*",
+        "ext-session": "*",
+        "symfony/clock": "^8.0",
+        "symfony/config": "^8.0",
+        "symfony/console": "^8.0",
+        "symfony/http-foundation": "^8.0",
+        "symfony/mailer": "^8.0",
+        "symfony/routing": "^8.0",
+        "twig/twig": "^3.0"
+    },
+    "require-dev": {
+        "phpstan/phpstan": "^2.1",
+        "phpunit/phpunit": "^13.0",
+        "squizlabs/php_codesniffer": "^3.11 || ^4.0"
+    },
+    "autoload": {
+        "psr-4": {
+            "WkProjects\\WebCore\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "WkProjects\\WebCore\\Tests\\": "tests/"
+        }
+    },
+    "scripts": {
+        "lint": "find src tests -name '*.php' -print0 | xargs -0 -n1 php -l -d short_open_tag=0 > /dev/null",
+        "test": "phpunit",
+        "analyse": "phpstan analyse --memory-limit=512M",
+        "cs": "phpcs"
+    },
+    "config": {
+        "platform": {
+            "php": "8.5"
+        },
+        "sort-packages": true
+    },
+    "extra": {
+        "branch-alias": {
+            "dev-main": "1.x-dev"
+        }
+    }
+}
