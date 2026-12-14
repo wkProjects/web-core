@@ -9,12 +9,15 @@ use InvalidArgumentException;
 use function Symfony\Component\Clock\now;
 
 /**
- * Logging in with nickname and password, starting the login session, and confirming the current password of a
- * logged-in user. Failed attempts are counted atomically under a row lock (FOR UPDATE) before password
- * verification, so parallel requests cannot bypass the lockout.
+ * Logging in with nickname and password, starting and validating the login session, and confirming the current
+ * password of a logged-in user against the unified `users` table. Failed attempts are counted atomically under a
+ * row lock (FOR UPDATE) before password verification, so parallel requests cannot bypass the lockout, and account
+ * state is re-verified under a short row lock after password verification so stale credentials or concurrent bans
+ * cannot succeed.
  */
 final readonly class Auth
 {
+    public const string TABLE = 'users';
     /** After this many wrong passwords the account is locked for LOCK_SECONDS. Per account, because behind the proxy there is no reliable client IP. */
     public const int MAX_FAILURES = 5;
     public const int LOCK_SECONDS = 15 * 60;
@@ -28,51 +31,36 @@ final readonly class Auth
     public const string BANNED = 'Du bist gebannt!';
 
     /**
-     * @param string       $table           account table name (e.g. "users" or "userData")
-     * @param string|null  $bannedColumn    optional integer flag column (1 = banned, e.g. "u_banned")
-     * @param string|null  $lastLoginColumn optional timestamp column updated on login (e.g. "u_last_login")
-     * @param list<string> $sessionColumns  optional extra scalar columns copied into Session::login()
+     * @param list<string> $sessionColumns optional extra scalar columns copied into Session::login()
      */
     public function __construct(
         private Database $db,
-        private string $table,
-        private ?string $bannedColumn = null,
-        private ?string $lastLoginColumn = null,
         private array $sessionColumns = [],
     ) {
-        self::assertIdentifier($table);
-        if ($bannedColumn !== null) {
-            self::assertIdentifier($bannedColumn);
-        }
-        if ($lastLoginColumn !== null) {
-            self::assertIdentifier($lastLoginColumn);
-        }
         foreach ($sessionColumns as $column) {
             self::assertIdentifier($column);
         }
     }
 
-    /** Check nickname and password and log in to $session. Returns null on success, otherwise the message to show. */
+    /**
+     * Check nickname and password and log in to $session. Returns null on success, otherwise the message to show.
+     * Call outside an active transaction: countAttempt() and the post-verify check open their own transactions.
+     */
     public function attempt(string $nick, string $password, Session $session): ?string
     {
-        $columns = ['u_id', 'u_pass'];
-        if ($this->bannedColumn !== null) {
-            $columns[] = $this->bannedColumn;
-        }
-        foreach ($this->sessionColumns as $column) {
-            if (!in_array($column, $columns, true)) {
-                $columns[] = $column;
-            }
-        }
-        $select = implode(', ', array_map(static fn (string $c): string => "`{$c}`", $columns));
-        $account = $this->db->one("SELECT {$select} FROM `{$this->table}` WHERE `u_nick` = ? LIMIT 1", [$nick]);
+        $normalizedNick = Users::normalizeNick($nick);
+        $account = $this->db->one(
+            'SELECT `id`, `password`, `password_version` FROM `' . self::TABLE . '` WHERE `nick` = ? LIMIT 1',
+            [$normalizedNick],
+        );
 
-        if ($account === null || !$this->countAttempt((int) $account['u_id'])) {
+        if ($account === null || !$this->countAttempt((int) $account['id'])) {
             $this->dummyVerify();
             return self::ERROR;
         }
-        $id = (int) $account['u_id'];
-        $hash = (string) $account['u_pass'];
+        $id = (int) $account['id'];
+        $hash = (string) $account['password'];
+        $expectedVersion = (int) $account['password_version'];
         if (strlen($password) > Password::MAX_LENGTH) {
             $this->dummyVerify();
             return self::ERROR;   // already counted
@@ -81,49 +69,83 @@ final readonly class Auth
             return self::ERROR;   // already counted
         }
 
-        if ($this->bannedColumn !== null && (int) $account[$this->bannedColumn] === 1) {
-            // Undo the pre-counted failure (also for banned accounts) and reveal ban only after correct password
-            $this->db->query(
-                "UPDATE `{$this->table}` SET `u_login_failures` = 0, `u_login_locked_until` = NULL WHERE `u_id` = ?",
-                [$id],
+        // Compute any Argon2id upgrade hash outside the row lock
+        $rehashed = Password::needsRehash($hash) ? Password::hash($password) : null;
+
+        $columns = ['password', 'password_version', 'banned'];
+        foreach ($this->sessionColumns as $column) {
+            if (!in_array($column, $columns, true)) {
+                $columns[] = $column;
+            }
+        }
+        $select = implode(', ', array_map(static fn (string $c): string => "`{$c}`", $columns));
+
+        /** @var array{status: 'ok', values: array<string, scalar>}|array{status: 'error'|'banned'} $outcome */
+        $outcome = $this->db->transaction(function () use ($id, $normalizedNick, $hash, $expectedVersion, $rehashed, $select): array {
+            $current = $this->db->one(
+                'SELECT ' . $select . ' FROM `' . self::TABLE . '` WHERE `id` = ? AND `nick` = ? FOR UPDATE',
+                [$id, $normalizedNick],
             );
+            if ($current === null || (int) $current['password_version'] !== $expectedVersion) {
+                return ['status' => 'error'];
+            }
+
+            if ((int) $current['banned'] !== 0) {
+                // Undo the pre-counted failure (also for banned accounts) and reveal ban only after correct password
+                $this->db->query(
+                    'UPDATE `' . self::TABLE . '` SET `login_failures` = 0, `login_locked_until` = NULL WHERE `id` = ?',
+                    [$id],
+                );
+                return ['status' => 'banned'];
+            }
+
+            // A concurrent login can upgrade the same password without bumping its version. Keep its hash.
+            if ($rehashed !== null && (string) $current['password'] === $hash) {
+                $this->db->query(
+                    'UPDATE `' . self::TABLE . '` SET `password` = ?, `login_failures` = 0, `login_locked_until` = NULL, `last_login` = CURRENT_TIMESTAMP WHERE `id` = ?',
+                    [$rehashed, $id],
+                );
+            } else {
+                $this->db->query(
+                    'UPDATE `' . self::TABLE . '` SET `login_failures` = 0, `login_locked_until` = NULL, `last_login` = CURRENT_TIMESTAMP WHERE `id` = ?',
+                    [$id],
+                );
+            }
+
+            /** @var array<string, scalar> $sessionValues */
+            $sessionValues = [];
+            foreach ($this->sessionColumns as $column) {
+                $val = $current[$column] ?? null;
+                if (is_scalar($val)) {
+                    $sessionValues[$column] = $val;
+                }
+            }
+            return ['status' => 'ok', 'values' => $sessionValues];
+        });
+
+        if ($outcome['status'] === 'error') {
+            return self::ERROR;
+        }
+        if ($outcome['status'] === 'banned') {
             return self::BANNED;
         }
 
-        $extraSet = $this->lastLoginColumn !== null ? ", `{$this->lastLoginColumn}` = CURRENT_TIMESTAMP" : '';
-        $this->db->query(
-            "UPDATE `{$this->table}` SET `u_login_failures` = 0, `u_login_locked_until` = NULL{$extraSet} WHERE `u_id` = ?",
-            [$id],
-        );
-
-        if (Password::needsRehash($hash)) {
-            // Only over the hash just checked: a password changed meanwhile (account page, reset link) stays
-            $this->db->query(
-                "UPDATE `{$this->table}` SET `u_pass` = ? WHERE `u_id` = ? AND `u_pass` = ?",
-                [Password::hash($password), $id, $hash],
-            );
-        }
-
-        /** @var array<string, scalar> $sessionValues */
-        $sessionValues = [];
-        foreach ($this->sessionColumns as $column) {
-            $val = $account[$column] ?? null;
-            if (is_scalar($val)) {
-                $sessionValues[$column] = $val;
-            }
-        }
-        $session->login($id, $sessionValues);
+        $session->login($id, $expectedVersion, $outcome['values']);
         return null;
     }
 
     /**
      * Confirm the current password of a logged-in user before sensitive changes (password, e-mail, account
      * deletion). Wrong passwords count towards the same atomic lock as at login, so a taken-over session cannot
-     * be used to brute-force it.
+     * be used to brute-force it. Call outside an active transaction: countAttempt() and the post-verify check open
+     * their own transactions.
      */
     public function confirm(int $userId, string $password): bool
     {
-        $account = $this->db->one("SELECT `u_id`, `u_pass` FROM `{$this->table}` WHERE `u_id` = ? LIMIT 1", [$userId]);
+        $account = $this->db->one(
+            'SELECT `id`, `password`, `password_version` FROM `' . self::TABLE . '` WHERE `id` = ? LIMIT 1',
+            [$userId],
+        );
         if ($account === null || !$this->countAttempt($userId)) {
             $this->dummyVerify();
             return false;
@@ -132,14 +154,82 @@ final readonly class Auth
             $this->dummyVerify();
             return false;   // already counted
         }
-        if (!password_verify($password, (string) $account['u_pass'])) {
+        $hash = (string) $account['password'];
+        $expectedVersion = (int) $account['password_version'];
+        if (!password_verify($password, $hash)) {
             return false;   // already counted
         }
-        $this->db->query(
-            "UPDATE `{$this->table}` SET `u_login_failures` = 0, `u_login_locked_until` = NULL WHERE `u_id` = ?",
-            [$userId],
-        );
-        return true;
+
+        return $this->db->transaction(function () use ($userId, $expectedVersion): bool {
+            $current = $this->db->one(
+                'SELECT `password_version`, `banned` FROM `' . self::TABLE . '` WHERE `id` = ? FOR UPDATE',
+                [$userId],
+            );
+            if (
+                $current === null
+                || (int) $current['banned'] !== 0
+                || (int) $current['password_version'] !== $expectedVersion
+            ) {
+                return false;
+            }
+            $this->db->query(
+                'UPDATE `' . self::TABLE . '` SET `login_failures` = 0, `login_locked_until` = NULL WHERE `id` = ?',
+                [$userId],
+            );
+            return true;
+        });
+    }
+
+    /**
+     * Load the authenticated user of $session from `users`, or null for visitors. Logs out and returns null if the
+     * account no longer exists, has a nonzero `banned` flag, or its `password_version` differs from the session.
+     * Returns only `id`, `nick`, and any requested `$extraColumns`.
+     *
+     * @param list<string> $extraColumns
+     * @return ($extraColumns is array{} ? array{id: int, nick: string}|null : array{id: int, nick: string, ...<string, mixed>}|null)
+     */
+    public function currentUser(Session $session, array $extraColumns = []): ?array
+    {
+        foreach ($extraColumns as $column) {
+            self::assertIdentifier($column);
+        }
+        $id = $session->userId();
+        if ($id === null) {
+            return null;
+        }
+
+        $columns = ['id', 'nick', 'password_version', 'banned'];
+        foreach ($extraColumns as $column) {
+            if (!in_array($column, $columns, true)) {
+                $columns[] = $column;
+            }
+        }
+        $select = implode(', ', array_map(static fn (string $c): string => "`{$c}`", $columns));
+        $row = $this->db->one('SELECT ' . $select . ' FROM `' . self::TABLE . '` WHERE `id` = ? LIMIT 1', [$id]);
+        if (
+            $row === null
+            || (int) $row['banned'] !== 0
+            || (int) $row['password_version'] !== $session->passwordVersion()
+        ) {
+            $session->logout();
+            return null;
+        }
+
+        $base = [
+            'id' => $id,
+            'nick' => (string) $row['nick'],
+        ];
+        if ($extraColumns === []) {
+            return $base;
+        }
+        $user = $base;
+        foreach ($extraColumns as $column) {
+            if ($column !== 'id' && $column !== 'nick') {
+                $user[$column] = $row[$column] ?? null;
+            }
+        }
+        /** @var array{id: int, nick: string, ...<string, mixed>} $user */
+        return $user;
     }
 
     /**
@@ -154,15 +244,15 @@ final readonly class Auth
         return $this->db->transaction(function () use ($id): bool {
             $now = now()->getTimestamp();
             $row = $this->db->one(
-                "SELECT `u_login_failures`, `u_login_locked_until` FROM `{$this->table}` WHERE `u_id` = ? FOR UPDATE",
+                'SELECT `login_failures`, `login_locked_until` FROM `' . self::TABLE . '` WHERE `id` = ? FOR UPDATE',
                 [$id],
             );
-            if ($row === null || ($row['u_login_locked_until'] !== null && (int) $row['u_login_locked_until'] > $now)) {
+            if ($row === null || ($row['login_locked_until'] !== null && (int) $row['login_locked_until'] > $now)) {
                 return false;
             }
-            $failures = ($row['u_login_locked_until'] === null ? (int) $row['u_login_failures'] : 0) + 1;
+            $failures = ($row['login_locked_until'] === null ? (int) $row['login_failures'] : 0) + 1;
             $this->db->query(
-                "UPDATE `{$this->table}` SET `u_login_failures` = ?, `u_login_locked_until` = ? WHERE `u_id` = ?",
+                'UPDATE `' . self::TABLE . '` SET `login_failures` = ?, `login_locked_until` = ? WHERE `id` = ?',
                 [$failures, $failures >= self::MAX_FAILURES ? $now + self::LOCK_SECONDS : null, $id],
             );
             return true;

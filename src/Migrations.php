@@ -57,15 +57,21 @@ final readonly class Migrations
     }
 
     /**
-     * Applies the pending migrations, each recorded right after it succeeded. Stops at the first that fails and
-     * throws: its statements before the failing one stay applied, it isn't recorded.
+     * Applies the pending migrations, each recorded right after it succeeded. Stops at the first that fails, rolls
+     * back any open SQL transaction on the connection before releasing the lock, and throws: DDL statements before
+     * the failing statement stay applied (MariaDB commits DDL implicitly), while an uncommitted START TRANSACTION
+     * block is rolled back cleanly and the migration is not recorded.
      *
      * @param (callable(string): void)|null $starting called with the file name before each migration
      * @return list<string> the applied files
-     * @throws RuntimeException naming the file that failed
+     * @throws RuntimeException if called inside an active transaction or if a migration fails
      */
     public function migrate(?callable $starting = null): array
     {
+        if ($this->db->pdo()->inTransaction()) {
+            throw new RuntimeException('Migrations::migrate() cannot run inside an active transaction');
+        }
+
         // Locks are server-wide: the name includes the database, apps on the same server don't wait for each other
         $lock = $this->db->value("SELECT CONCAT(DATABASE(), '.', ?)", [self::TABLE]);
         if ($this->db->value('SELECT GET_LOCK(?, ?)', [$lock, self::LOCK_TIMEOUT]) !== 1) {
@@ -85,7 +91,12 @@ final readonly class Migrations
                 try {
                     $this->db->script($sql);
                 } catch (RuntimeException $e) {
+                    $this->rollbackOpenTransaction();
                     throw new RuntimeException("Migration {$name} failed: " . $e->getMessage(), 0, $e);
+                }
+                if ($this->db->pdo()->inTransaction()) {
+                    $this->rollbackOpenTransaction();
+                    throw new RuntimeException("Migration {$name} failed: script left a transaction open");
                 }
                 $this->db->query('INSERT INTO `' . self::TABLE . '` (`name`) VALUES (?)', [$name]);
                 $applied[] = $name;
@@ -93,6 +104,22 @@ final readonly class Migrations
             return $applied;
         } finally {
             $this->db->value('SELECT RELEASE_LOCK(?)', [$lock]);
+        }
+    }
+
+    /**
+     * Roll back an uncommitted SQL transaction started via START TRANSACTION inside Database::script().
+     * Uses raw SQL ROLLBACK because PDO::rollBack() checks PDO's internal beginTransaction() flag, which is not set
+     * by raw SQL statements even when pdo_mysql reports SERVER_STATUS_IN_TRANS via inTransaction().
+     */
+    private function rollbackOpenTransaction(): void
+    {
+        try {
+            if ($this->db->pdo()->inTransaction()) {
+                $this->db->pdo()->exec('ROLLBACK');
+            }
+        } catch (\Throwable) {
+            // Connection closed; the server rolls back uncommitted session transactions automatically.
         }
     }
 

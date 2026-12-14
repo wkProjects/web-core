@@ -38,7 +38,9 @@ final class MigrateCommand
         } catch (RuntimeException $e) {
             $errors = $output instanceof ConsoleOutputInterface ? $output->getErrorOutput() : $output;
             $errors->writeln($e->getMessage());
-            $errors->writeln('Abgebrochen. Anweisungen vor der fehlerhaften sind ausgeführt, die Migration ist nicht als erledigt vermerkt (migrations/README.md).');
+            $errors->writeln('Abgebrochen. Eine beim Skriptfehler noch offene Transaktion wird zurückgerollt.');
+            $errors->writeln('DDL und bereits bestätigte Änderungen bleiben bestehen.');
+            $errors->writeln('Vor einem erneuten Versuch den Datenbankstand und die Einträge in schema_migrations prüfen (migrations/README.md).');
             return Command::FAILURE;
         }
         $output->writeln($applied === [] ? 'Datenbank ist aktuell.' : count($applied) . ' Migration(en) ausgeführt.');

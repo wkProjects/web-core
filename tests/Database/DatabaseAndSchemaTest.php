@@ -98,6 +98,89 @@ final class DatabaseAndSchemaTest extends DatabaseTestCase
         }
     }
 
+    public function testMigrationsRollsBackFailedOrUnclosedScriptTransactionsWithoutImplicitCommit(): void
+    {
+        $dir = sys_get_temp_dir() . '/webcore-tx-mig-' . bin2hex(random_bytes(6));
+        mkdir($dir, 0777, true);
+        $observer = $this->secondConnection();
+        try {
+            $migrations = new Migrations($this->db, $dir);
+
+            // Reject entry inside an active transaction
+            try {
+                $this->db->transaction(static fn () => $migrations->migrate());
+                self::fail('Expected RuntimeException when entering migrate() inside a transaction');
+            } catch (RuntimeException $e) {
+                self::assertStringContainsString('active transaction', $e->getMessage());
+            }
+
+            // Failing final insert inside START TRANSACTION must roll back before releasing lock or retrying
+            file_put_contents(
+                $dir . '/0001-copy.sql',
+                "CREATE TABLE IF NOT EXISTS `copy_a` (`id` int PRIMARY KEY) ENGINE=InnoDB;\n"
+                . "CREATE TABLE IF NOT EXISTS `copy_b` (`id` int PRIMARY KEY) ENGINE=InnoDB;\n"
+                . "START TRANSACTION;\n"
+                . "INSERT INTO `copy_a` (`id`) VALUES (1);\n"
+                . "INSERT INTO `copy_b` (`id`) VALUES (1), (1);\n"
+                . "COMMIT;\n",
+            );
+
+            $output = new BufferedOutput();
+            self::assertSame(Command::FAILURE, (new MigrateCommand($migrations))($output));
+            $message = $output->fetch();
+            self::assertStringContainsString('0001-copy.sql', $message);
+            self::assertStringContainsString('offene Transaktion wird zurückgerollt', $message);
+            self::assertStringContainsString('DDL und bereits bestätigte Änderungen bleiben bestehen', $message);
+
+            self::assertFalse($this->db->pdo()->inTransaction(), 'open transaction rolled back on original connection');
+            self::assertSame(0, $observer->value('SELECT COUNT(*) FROM `copy_a`'), 'no partial rows visible to observer');
+            self::assertSame(['0001-copy.sql'], $migrations->pending());
+
+            // Retry on the SAME connection (runs CREATE TABLE IF NOT EXISTS schema_migrations): still no implicit commit of partial rows
+            try {
+                $migrations->migrate();
+                self::fail('Expected retry of broken script to throw again');
+            } catch (RuntimeException) {
+            }
+            self::assertSame(0, $observer->value('SELECT COUNT(*) FROM `copy_a`'));
+            self::assertSame(['0001-copy.sql'], (new Migrations($this->secondConnection(), $dir))->pending());
+
+            // Script returning with a transaction left open is rolled back and rejected
+            file_put_contents(
+                $dir . '/0001-copy.sql',
+                "START TRANSACTION;\nINSERT INTO `copy_a` (`id`) VALUES (1);\n",
+            );
+            try {
+                $migrations->migrate();
+                self::fail('Expected unclosed script transaction to fail');
+            } catch (RuntimeException $e) {
+                self::assertStringContainsString('left a transaction open', $e->getMessage());
+            }
+            self::assertFalse($this->db->pdo()->inTransaction());
+            self::assertSame(0, $observer->value('SELECT COUNT(*) FROM `copy_a`'));
+            self::assertSame(['0001-copy.sql'], $migrations->pending());
+
+            // Fixed script succeeds on a fresh connection
+            file_put_contents(
+                $dir . '/0001-copy.sql',
+                "CREATE TABLE IF NOT EXISTS `copy_a` (`id` int PRIMARY KEY) ENGINE=InnoDB;\n"
+                . "CREATE TABLE IF NOT EXISTS `copy_b` (`id` int PRIMARY KEY) ENGINE=InnoDB;\n"
+                . "START TRANSACTION;\n"
+                . "INSERT INTO `copy_a` (`id`) VALUES (1);\n"
+                . "INSERT INTO `copy_b` (`id`) VALUES (1);\n"
+                . "COMMIT;\n",
+            );
+            self::assertSame(['0001-copy.sql'], (new Migrations($this->secondConnection(), $dir))->migrate());
+            self::assertSame(1, $observer->value('SELECT COUNT(*) FROM `copy_a`'));
+            self::assertSame(1, $observer->value('SELECT COUNT(*) FROM `copy_b`'));
+        } finally {
+            foreach (glob($dir . '/*') ?: [] as $file) {
+                @unlink($file);
+            }
+            @rmdir($dir);
+        }
+    }
+
     public function testCronLogAndSessionCleanup(): void
     {
         $this->db->script('CREATE TABLE `cron_logs` (

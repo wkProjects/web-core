@@ -9,29 +9,42 @@ use PHPUnit\Framework\TestCase;
 use RuntimeException;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Output\BufferedOutput;
+use Symfony\Component\HttpFoundation\Session\Storage\MockArraySessionStorage;
 use Symfony\Component\Mime\Address;
 use WkProjects\WebCore\Auth;
 use WkProjects\WebCore\Command\PasswordResetsCommand;
 use WkProjects\WebCore\Database;
 use WkProjects\WebCore\Mail;
 use WkProjects\WebCore\Migrations;
-use WkProjects\WebCore\PasswordReset;
 use WkProjects\WebCore\PasswordResetMailer;
+use WkProjects\WebCore\Session;
+use WkProjects\WebCore\Users;
 
 final class ValidationAndGuardsTest extends TestCase
 {
-    public function testAuthRejectsInvalidSqlIdentifiers(): void
+    public function testAuthRejectsInvalidSessionColumnIdentifiers(): void
     {
         $db = Database::fromEnv([]);
         $this->expectException(InvalidArgumentException::class);
-        new Auth($db, table: 'users; DROP TABLE users');
+        new Auth($db, sessionColumns: ['last_news; DROP TABLE users']);
     }
 
-    public function testPasswordResetRejectsInvalidSqlIdentifiers(): void
+    public function testAuthCurrentUserRejectsInvalidExtraColumnIdentifiers(): void
     {
-        $db = Database::fromEnv([]);
+        $auth = new Auth(Database::fromEnv([]));
+        $session = new Session(static fn (): MockArraySessionStorage => new MockArraySessionStorage(), cookieSent: false);
+
         $this->expectException(InvalidArgumentException::class);
-        new PasswordReset($db, usersTable: 'users', requestsTable: 'bad-table');
+        $auth->currentUser($session, extraColumns: ['bad-column']);
+    }
+
+    public function testUsersNicknameNormalizationAndValidation(): void
+    {
+        self::assertSame('Lou', Users::normalizeNick(" \tLou\n "));
+        self::assertSame('empty', Users::nickProblem(''));
+        self::assertSame('empty', Users::nickProblem(" \t\r\n\0 "));
+        self::assertNull(Users::nickProblem('  ' . str_repeat('ä', Users::MAX_NICK) . '  '));
+        self::assertSame('too_long', Users::nickProblem(str_repeat('ä', Users::MAX_NICK + 1)));
     }
 
     public function testPasswordResetMailerRejectsEmptySiteUrl(): void
@@ -42,8 +55,6 @@ final class ValidationAndGuardsTest extends TestCase
             '',
             'example.org',
             static fn (string $r, array $p = []): string => "/{$r}",
-            'users',
-            'reset_requests',
         );
 
         $this->expectException(RuntimeException::class);
@@ -58,8 +69,6 @@ final class ValidationAndGuardsTest extends TestCase
             '',
             'example.org',
             static fn (string $r, array $p = []): string => "/{$r}",
-            'users',
-            'reset_requests',
         );
         $command = new PasswordResetsCommand($mailer);
 

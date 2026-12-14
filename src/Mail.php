@@ -13,7 +13,7 @@ use Symfony\Component\Mime\Email;
 /** E-mail addresses entered in forms, and plain-text mails sent via MAILER_DSN (Symfony Mailer). */
 final class Mail
 {
-    /** Maximum length of an address, as in the database (u_mail) */
+    /** Maximum length of an address, as in the database (users.mail) */
     public const int MAX_LENGTH = 100;
 
     public function __construct(
