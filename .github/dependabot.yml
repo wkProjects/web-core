@@ -1,0 +1,24 @@
+version: 2
+updates:
+  # composer.lock (the development tools and locked test versions). web-core is a library: a new major
+  # version is added to the range in composer.json instead of replacing it, so projects can still install it
+  - package-ecosystem: "composer"
+    directory: "/"
+    versioning-strategy: widen
+    schedule:
+      interval: "daily"
+    cooldown:
+      default-days: 7
+    groups:
+      # Symfony releases its components together; one PR instead of one per component
+      symfony:
+        patterns:
+          - "symfony/*"
+
+  # Keeps the pinned action hashes in .github/workflows/ up to date (with the version comment)
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
