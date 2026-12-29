@@ -1,6 +1,6 @@
 # wkprojects/web-core
 
-Shared PHP 8.5 web infrastructure for wkprojects applications (`wkqb-web`, `wkstats`).
+Shared web infrastructure (PHP 8.5 or newer) for wkprojects applications (`wkqb-web`, `wkstats`).
 
 ## Included components
 
