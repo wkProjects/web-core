@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   tests:
-    name: Tests (PHP 8.5${{ matrix.dependencies == 'lowest' && ', lowest dependencies' || '' }})
+    name: Tests (PHP ${{ matrix.php }}${{ matrix.dependencies == 'lowest' && ', lowest dependencies' || '' }})
     runs-on: ubuntu-latest
     services:
       mariadb:
@@ -32,6 +32,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # The lowest version composer.json allows, and the one of the apps' runtime image (docker-php-runtime)
+        php: ['8.5', '8.6']
         dependencies: ['highest', 'lowest']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -39,7 +41,7 @@ jobs:
           persist-credentials: false
       - uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
         with:
-          php-version: '8.5'
+          php-version: ${{ matrix.php }}
           extensions: mbstring, pdo, pdo_mysql
           coverage: none
       - run: composer update --no-interaction --no-progress --prefer-dist ${PREFER_LOWEST:+--prefer-lowest}
@@ -62,7 +64,7 @@ jobs:
           persist-credentials: false
       - uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
         with:
-          php-version: '8.5'
+          php-version: '8.6'
           extensions: mbstring, pdo, pdo_mysql
           coverage: none
       - run: composer install --no-interaction --no-progress --prefer-dist
